@@ -12,8 +12,10 @@ import { newGameState, type Found } from '../../../src/engine/engine.ts';
 import type { GameState } from '../../../src/engine/types.ts';
 import { ROUTES, type RouteStep } from '../../../src/content/routes.ts';
 import { actionsOf, label, puzzleContext, start, stateShows, step, type Action, type Model, type StepResult } from './actions.ts';
+import { addCounts, emptyCounts, type AuditCounts } from './audit.ts';
 import { canonical, counters, keyOf, type Counter } from './key.ts';
 import { compareStates, exploreNight, sceneMoves, transitionItems, type Finding, type NightOutput, type Witness } from './night.ts';
+import { paraId, renderProblem } from './parity.ts';
 import { reducedResults } from './puzzles.ts';
 
 export interface SearchOptions {
@@ -33,6 +35,15 @@ export interface SearchOptions {
   found?: Found;
   /** Every edge each night expanded, as it is merged (`--full-graph`); the lines are not kept. */
   onGraph?: (night: number, lines: readonly string[]) => void;
+  /** Hand-built lines of action labels, seeded like the routes (`spoilers/hints.json`). */
+  hints?: ReadonlyArray<{ for: readonly string[]; reads?: readonly unknown[]; path: readonly string[] }>;
+}
+
+/** How a hint replayed: where it stopped, if it did, and which of the items it is for it no longer shows. */
+export interface HintCheck {
+  index: number;
+  broken?: { at: number; label: string };
+  missing: string[];
 }
 
 export interface NightNode {
@@ -58,6 +69,8 @@ export interface NightNode {
 
 export interface FullWitness extends Witness {
   nights: number;
+  /** Where the witness came from: `start`, `route:<ending>`, `hint:<n>`, `night:<id>` (a wave) or `goal` (a goal search). */
+  via?: string;
 }
 
 export interface SearchResult {
@@ -73,6 +86,15 @@ export interface SearchResult {
   selfChecks: number;
   waves: number;
   stopped: 'no nights left' | 'night budget spent';
+  hints: HintCheck[];
+  /** The condition audit over every night explored (`audit.ts`). */
+  audit: AuditCounts;
+  /** Every distinct paragraph put on screen in the explored nights (`parity.ts` paraId). */
+  paragraphs: Set<string>;
+  /** Paragraphs that render wrongly, each with the shortest path found that shows it. */
+  renderFails: Map<string, { problem: string; path: Action[]; nights: number }>;
+  /** Per explored night: its explored graph, for what each state can still reach (merged by key in `findings.ts`), and the states one action from each ending (`night.ts`). */
+  reach: Array<{ night: number; reach: NightOutput['reach']; oneAway: NightOutput['oneAway'] }>;
 }
 
 /** Night edges in a fixed order, independent of locale: by night, then later nights (by id), then endings (by id). */
@@ -114,58 +136,94 @@ function persistentFacts(m: Model, s: GameState): string[] {
   return out;
 }
 
-/** Play a scripted route through the tool's own model (§4.5 Seeds): its nights' 02:47 states and its ending, with paths. */
-export function routeNights(
-  m: Model,
-  steps: readonly RouteStep[],
-  first: StepResult,
-): { nights: Array<{ result: StepResult; path: Action[] }>; ending?: { ending: string; path: Action[] }; witnesses: Witness[]; sceneEdges: string[] } {
+/** What playing a fixed line of actions through the tool's own model met: its nights' 02:47 states, its ending, and what it showed. */
+export interface Played {
+  nights: Array<{ result: StepResult; path: Action[] }>;
+  ending?: { ending: string; path: Action[] };
+  witnesses: Witness[];
+  sceneEdges: string[];
+  /** Where a line of labels stopped, if one wasn't on offer (`labelNights`). */
+  broken?: { at: number; label: string };
+}
+
+/** A player that takes actions one by one from `first`, recording as `routeNights` and `labelNights` need. */
+function player(m: Model, first: StepResult) {
   let r = first;
   const path: Action[] = [];
-  const nights: Array<{ result: StepResult; path: Action[] }> = [];
-  const witnesses: Witness[] = [];
-  const sceneEdges: string[] = [];
+  const out: Played = { nights: [], witnesses: [], sceneEdges: [] };
+  /** What a state shows besides its text: the choices on offer and the asides beside its entries. */
+  const shows = () => {
+    const sh = stateShows(m, r.state);
+    for (const id of sh.offered) out.witnesses.push({ item: `choice:${id}`, path: [...path] });
+    for (const key of sh.asides) out.witnesses.push({ item: `aside:${key}`, path: [...path] });
+  };
   const take = (a: Action) => {
     const loop = r.state.loop;
     const from = r.state;
-    for (const id of stateShows(m, r.state).offered) witnesses.push({ item: `choice:${id}`, path: [...path] });
+    shows();
     r = step(m, r.state, a);
     path.push(a);
-    sceneEdges.push(...sceneMoves(from, a, r));
-    for (const item of [...transitionItems(r.obs), `act:${r.state.act}`]) witnesses.push({ item, path: [...path] });
-    if (r.state.loop !== loop && !r.state.ending) nights.push({ result: r, path: [...path] });
+    out.sceneEdges.push(...sceneMoves(from, a, r));
+    for (const item of [...transitionItems(r.obs), `act:${r.state.act}`]) out.witnesses.push({ item, path: [...path] });
+    if (r.state.loop !== loop && !r.state.ending) out.nights.push({ result: r, path: [...path] });
   };
+  const done = (): Played => {
+    // The line's last state shows things too.
+    shows();
+    return r.state.ending ? { ...out, ending: { ending: r.state.ending, path } } : out;
+  };
+  return { take, done, get state() { return r.state; } };
+}
+
+/** Play a scripted route through the tool's own model (§4.5 Seeds): its nights' 02:47 states and its ending, with paths. */
+export function routeNights(m: Model, steps: readonly RouteStep[], first: StepResult): Played {
+  const p = player(m, first);
   const until = (minute: number) => {
-    const loop = r.state.loop;
-    for (let guard = 0; r.state.loop === loop && r.state.minute < minute && !r.state.ending && !r.state.puzzle; guard++) {
+    const loop = p.state.loop;
+    for (let guard = 0; p.state.loop === loop && p.state.minute < minute && !p.state.ending && !p.state.puzzle; guard++) {
       if (guard > 200) throw new Error(`route: waiting never reached minute ${minute}`);
-      if (!actionsOf(m, r.state).some((a) => a.t === 'wait')) {
-        take({ t: 'back' });
+      if (!actionsOf(m, p.state).some((a) => a.t === 'wait')) {
+        p.take({ t: 'back' });
         continue;
       }
-      const gap = minute - r.state.minute;
-      take({ t: 'wait', n: gap >= 10 ? 10 : gap >= 5 ? 5 : 1 });
+      const gap = minute - p.state.minute;
+      p.take({ t: 'wait', n: gap >= 10 ? 10 : gap >= 5 ? 5 : 1 });
     }
   };
   for (const st of steps) {
-    if (r.state.ending) break;
-    if ('do' in st) take(st.do === 'meta:back' ? { t: 'back' } : { t: 'c', id: st.do });
-    else if ('go' in st) take({ t: 'go', to: st.go });
-    else if ('wait' in st) take({ t: 'wait', n: st.wait });
+    if (p.state.ending) break;
+    if ('do' in st) p.take(st.do === 'meta:back' ? { t: 'back' } : { t: 'c', id: st.do });
+    else if ('go' in st) p.take({ t: 'go', to: st.go });
+    else if ('wait' in st) p.take({ t: 'wait', n: st.wait });
     else if ('until' in st) until(st.until);
     else if ('night' in st) until(46);
-    else if ('correct' in st) take({ t: 'strike', id: st.correct });
+    else if ('correct' in st) p.take({ t: 'strike', id: st.correct });
     else if ('solve' in st || 'fail' in st) {
-      const ctx = puzzleContext(r.state);
-      const id = r.state.puzzle!;
+      const ctx = puzzleContext(p.state);
+      const id = p.state.puzzle!;
       // Any result the opening can really report will do as a seed: the quickest solve, or leaving at once.
       const results = reducedResults(id, ctx);
       const ending = 'fail' in st ? results[0]! : (results.find((e) => e.kind === 'solved') ?? null);
       if (!ending) throw new Error(`route: ${id} can't be solved here`);
-      take({ t: 'pz', ending });
+      p.take({ t: 'pz', ending });
     }
   }
-  return { nights, witnesses, sceneEdges, ...(r.state.ending ? { ending: { ending: r.state.ending, path } } : {}) };
+  return p.done();
+}
+
+/**
+ * Play a line of action labels (`spoilers/hints.json`) through the tool's own model. Each label must be
+ * on offer where it is taken: a puzzle result by its label, which names its kind and minutes, among the
+ * results the opening can really report. A label not on offer stops the line, and says where.
+ */
+export function labelNights(m: Model, labels: readonly string[], first: StepResult): Played {
+  const p = player(m, first);
+  for (const [i, l] of labels.entries()) {
+    const a = actionsOf(m, p.state).find((x) => label(x) === l);
+    if (!a) return { ...p.done(), broken: { at: i, label: l } };
+    p.take(a);
+  }
+  return p.done();
 }
 
 export async function search(m: Model, opts: SearchOptions): Promise<SearchResult> {
@@ -181,10 +239,29 @@ export async function search(m: Model, opts: SearchOptions): Promise<SearchResul
   const counterMax: Record<string, number> = {};
   const factsSeen = new Set<string>();
   let selfChecks = 0;
+  const audit = emptyCounts(m.sites);
+  // The first screen's paragraphs, rendered like every other paragraph shown.
+  const paragraphs = new Set<string>(first.obs.paras?.map(paraId) ?? []);
+  const renderFails: SearchResult['renderFails'] = new Map();
+  for (const id of [...paragraphs].sort()) {
+    const problem = renderProblem(id);
+    if (problem) renderFails.set(id, { problem, path: [], nights: 0 });
+  }
+  const reach: SearchResult['reach'] = [];
 
+  // A witness's `nights` is provisional until the end (a route counts the 03:33s it passed, a wave's
+  // ending its night too), so a tie in actions is settled on the 03:33s each path really passes.
+  const exactNights = new WeakMap<object, number>();
+  const nightsExact = (w: { path: readonly Action[] }) => {
+    let k = exactNights.get(w);
+    if (k === undefined) exactNights.set(w, (k = nightsOf(w.path, first.state, m)));
+    return k;
+  };
+  const prefer = (w: { path: readonly Action[]; nights: number }, was: { path: readonly Action[]; nights: number } | undefined): boolean =>
+    !was || (w.path.length !== was.path.length ? w.path.length < was.path.length : better({ path: w.path, nights: nightsExact(w) }, { path: was.path, nights: nightsExact(was) }));
   const offer = (w: FullWitness) => {
     const was = witnesses.get(w.item);
-    if (!was || better(w, was)) witnesses.set(w.item, w);
+    if (prefer(w, was)) witnesses.set(w.item, w);
   };
   const checkedAt = new Map<string, number>();
   const addNight = (key: string, check: string, state: GameState, path: Action[], nights: number, wave: number, source: string): NightNode => {
@@ -212,36 +289,42 @@ export async function search(m: Model, opts: SearchOptions): Promise<SearchResul
   };
 
   // What a new game shows before any action.
-  for (const item of transitionItems(first.obs)) offer({ item, path: [], nights: 0 });
+  for (const item of transitionItems(first.obs)) offer({ item, path: [], nights: 0, via: 'start' });
   addNight(first.key, first.check, first.state, [], 0, 0, 'start');
   const link = (from: number, to: number | string, actions: number) => {
     const k = `${from}|${to}`;
     if (!edges.has(k) || edges.get(k)!.actions > actions) edges.set(k, { from, to, actions });
   };
-  if (opts.seeds) {
-    for (const [ending, route] of Object.entries(ROUTES)) {
-      if (!route) continue;
-      const r = routeNights(m, route.steps, first);
-      for (const w of r.witnesses) offer({ ...w, nights: 0 });
-      // Its moves join the scene graph, as every witness's do.
-      for (const e of r.sceneEdges) sceneEdges.add(e);
-      // A route's nights are linked in the night graph like any others: night to night, the last to its ending.
-      let prev = 0;
-      let prevAt = 0;
-      r.nights.forEach((n, i) => {
-        // (nights here counts the 03:33s passed: the n-th night's 02:47 follows n of them.)
-        const node = addNight(n.result.key, n.result.check, n.result.state, n.path, i + 1, 0, `route:${ending}`);
-        link(prev, node.id, n.path.length - prevAt);
-        prev = node.id;
-        prevAt = n.path.length;
-      });
-      if (r.ending) {
-        const w = { item: `ending:${r.ending.ending}`, path: r.ending.path, nights: r.nights.length };
-        const was = endings.get(r.ending.ending);
-        if (!was || better(w, was)) endings.set(r.ending.ending, w);
-        link(prev, `ending:${r.ending.ending}`, r.ending.path.length - prevAt);
-      }
+  /** A fixed line's witnesses, scene moves and nights join the run like any others: night to night, the last to its ending. */
+  const seed = (r: Played, source: string) => {
+    for (const w of r.witnesses) offer({ ...w, nights: 0, via: source });
+    for (const e of r.sceneEdges) sceneEdges.add(e);
+    let prev = 0;
+    let prevAt = 0;
+    r.nights.forEach((n, i) => {
+      // (nights here counts the 03:33s passed: the n-th night's 02:47 follows n of them.)
+      const node = addNight(n.result.key, n.result.check, n.result.state, n.path, i + 1, 0, source);
+      link(prev, node.id, n.path.length - prevAt);
+      prev = node.id;
+      prevAt = n.path.length;
+    });
+    if (r.ending) {
+      const w = { item: `ending:${r.ending.ending}`, path: r.ending.path, nights: r.nights.length, via: source };
+      if (prefer(w, endings.get(r.ending.ending))) endings.set(r.ending.ending, w);
+      link(prev, `ending:${r.ending.ending}`, r.ending.path.length - prevAt);
     }
+  };
+  if (opts.seeds) {
+    for (const [ending, route] of Object.entries(ROUTES)) if (route) seed(routeNights(m, route.steps, first), `route:${ending}`);
+  }
+  // Hints (spoilers/hints.json): each must replay, and still show what it is for.
+  const hints: HintCheck[] = [];
+  for (const [i, h] of (opts.hints ?? []).entries()) {
+    const r = labelNights(m, h.path, first);
+    const shown = new Set(r.witnesses.map((w) => w.item));
+    if (r.ending) shown.add(`ending:${r.ending.ending}`);
+    hints.push({ index: i, ...(r.broken ? { broken: r.broken } : {}), missing: h.for.filter((item) => !shown.has(item)) });
+    seed(r, `hint:${i}`);
   }
 
   const explore =
@@ -274,16 +357,22 @@ export async function search(m: Model, opts: SearchOptions): Promise<SearchResul
       selfChecks += out.selfChecks;
       for (const [k, v] of Object.entries(out.counterMax)) counterMax[k] = Math.max(counterMax[k] ?? -Infinity, v);
       for (const e of out.sceneEdges) sceneEdges.add(e);
-      for (const w of out.witnesses) offer({ ...w, path: [...night.path, ...w.path], nights: night.nights });
+      for (const w of out.witnesses) offer({ ...w, path: [...night.path, ...w.path], nights: night.nights, via: `night:${night.id}` });
       for (const f of out.findings) findings.push({ ...f, path: [...night.path, ...f.path], nights: night.nights });
+      addCounts(audit, out.audit);
+      for (const p of out.paragraphs) paragraphs.add(p);
+      for (const f of out.renderFails) {
+        const w = { problem: f.problem, path: [...night.path, ...f.path], nights: night.nights };
+        if (prefer(w, renderFails.get(f.para))) renderFails.set(f.para, w);
+      }
+      reach.push({ night: night.id, reach: out.reach, oneAway: out.oneAway });
       for (const o of out.outcomes) {
         const next = addNight(o.key, o.check, o.state, [...night.path, ...o.path], night.nights + 1, wave + 1, `night:${night.id}`);
         link(night.id, next.id, o.path.length);
       }
       for (const e of out.endings) {
-        const w = { item: `ending:${e.ending}`, path: [...night.path, ...e.path], nights: night.nights + 1 };
-        const was = endings.get(e.ending);
-        if (!was || better(w, was)) endings.set(e.ending, w);
+        const w = { item: `ending:${e.ending}`, path: [...night.path, ...e.path], nights: night.nights + 1, via: `night:${night.id}` };
+        if (prefer(w, endings.get(e.ending))) endings.set(e.ending, w);
         link(night.id, `ending:${e.ending}`, e.path.length);
       }
     });
@@ -309,6 +398,11 @@ export async function search(m: Model, opts: SearchOptions): Promise<SearchResul
     selfChecks,
     waves: wave,
     stopped,
+    hints,
+    audit,
+    paragraphs,
+    renderFails,
+    reach,
   };
 }
 

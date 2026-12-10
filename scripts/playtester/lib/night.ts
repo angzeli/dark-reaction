@@ -12,7 +12,9 @@
  */
 import type { GameState } from '../../../src/engine/types.ts';
 import { actionsOf, label, outsideFind, stateShows, step, type Action, type Model, type Observed } from './actions.ts';
+import { AUDIT, emptyCounts, type AuditCounts } from './audit.ts';
 import { keyOf, type Counter } from './key.ts';
+import { paraId, renderProblem } from './parity.ts';
 
 export interface NightInput {
   root: GameState;
@@ -63,7 +65,31 @@ export interface NightOutput {
   selfChecks: number;
   /** With `graph`: every edge expanded, `from action to` (keys; `to` may be `ending:<id>`), in expansion order. */
   graph?: string[];
+  /**
+   * This night's explored graph, for what each state can still reach (§5, D3), merged with every other
+   * night's by key in `findings.ts` (endingStats). Node `i`'s key is `keys[2i]`, `keys[2i + 1]` (the
+   * first 16 hex digits, as two 32-bit words); `kind[i]` is 2 if it was expanded, 1 if it was only met,
+   * 0 if it has no state of its own (a path's end at an ending or a 02:47, never an edge's end). Edge `j`
+   * goes from node `from[j]` to node `to[j]`, or, if `to[j]` < 0, to exit `-1 - to[j]`: an ending
+   * (`ending:<id>`) or a 02:47 state (its full key). `edges` counts the moves.
+   */
+  reach: { exits: string[]; keys: Uint32Array; kind: Uint8Array; from: Int32Array; to: Int32Array; edges: number };
+  /** For each ending: the expanded states one action from it (key prefixes, sorted). */
+  oneAway: Record<string, string[]>;
+  /** The condition audit's counts for this night (`audit.ts`). */
+  audit: AuditCounts;
+  /** Every distinct paragraph shown this night (`parity.ts` paraId), sorted. */
+  paragraphs: string[];
+  /** Paragraphs that render wrongly in either language, each with the first path found that shows it. */
+  renderFails: Array<{ para: string; problem: string; path: Action[] }>;
 }
+
+/** Problems rendering a paragraph, cached per thread: a pure function of the paragraph. */
+const rendered = new Map<string, string | null>();
+const renderOnce = (id: string): string | null => {
+  if (!rendered.has(id)) rendered.set(id, renderProblem(id));
+  return rendered.get(id)!;
+};
 
 /** The items a step shows (§5's vocabulary). */
 export function transitionItems(o: Observed): string[] {
@@ -166,6 +192,14 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
     expandedFlag.push(false);
     return parent.length - 1;
   };
+  // Each node's key, for the nodes that are states of this night: its first 16 hex digits as two numbers
+  // (a slice of the key would keep the whole digest alive); `| 0` keeps them small, and the Uint32Array below undoes it.
+  const metHi: number[] = [];
+  const metLo: number[] = [];
+  const met = (node: number, key: string) => {
+    metHi[node] = parseInt(key.slice(0, 8), 16) | 0;
+    metLo[node] = parseInt(key.slice(8, 16), 16) | 0;
+  };
 
   // Keys seen, by minute (a key includes the minute, so a minute's map can go once it's done).
   const seen: Array<Map<string, { node: number; check: string; strict?: string; scene: string }>> = Array.from({ length: 48 }, () => new Map());
@@ -183,6 +217,24 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
   let distinct = 1;
   const truncated: number[] = [];
   const graph: string[] | undefined = input.graph ? [] : undefined;
+  // The explored graph, for what each state can still reach: edges between nodes, or to an exit (−1 − index).
+  const nodeKey: string[] = [];
+  met(0, input.rootKey);
+  const edgeFrom: number[] = [];
+  const edgeTo: number[] = [];
+  const exitIndex = new Map<string, number>();
+  const exitOf = (name: string): number => {
+    let i = exitIndex.get(name);
+    if (i === undefined) exitIndex.set(name, (i = exitIndex.size));
+    return -1 - i;
+  };
+  // The root is also its own exit: whatever the night graph says its 02:47 can reach (routes, hints and goal searches link nights this night's budget may not).
+  edgeFrom.push(0);
+  edgeTo.push(exitOf(input.rootKey));
+  const oneAway = new Map<string, Set<string>>();
+  const audit = emptyCounts(m.sites);
+  const paras = new Set<string>();
+  const renderFails: NightOutput['renderFails'] = [];
 
   /** Note an item observed at the end of `parent` + `action` (action null: in the state `parent` itself). */
   const witness = (item: string, p: number, action: Action | null, extra?: string): boolean => {
@@ -225,25 +277,44 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
         }
       }
       if (over) continue;
+      nodeKey[c.node] = c.key.slice(0, 16);
 
-      const shows = stateShows(m, s);
+      // The audit watches what the state shows and every step out of it, and nothing else (not the self-check's replays).
+      AUDIT.counts = audit;
+      let shows: ReturnType<typeof stateShows>;
+      let actions: Action[];
+      try {
+        shows = stateShows(m, s);
+        actions = actionsOf(m, s);
+      } finally {
+        AUDIT.counts = null;
+      }
       for (const id of shows.offered) witness(`choice:${id}`, c.node, null);
       for (const key of shows.asides) witness(`aside:${key}`, c.node, null);
       for (const id of shows.consoleFinds) for (const item of outsideFind(m, s, id)) witness(item, c.node, null, `console:${id}`);
       for (const id of shows.keyFinds) for (const item of outsideFind(m, s, id)) witness(item, c.node, null, `keys:${id}`);
 
-      const actions = actionsOf(m, s);
       if (actions.length === 0 && !s.ending) findings.push({ kind: 'dead-end', detail: `nothing to do in ${s.scene} at minute ${s.minute}`, path: pathTo(c.node) });
 
       for (const a of actions) {
         let r;
+        AUDIT.counts = audit;
         try {
           r = step(m, s, a);
         } catch (e) {
           findings.push({ kind: 'engine-error', detail: `${label(a)}: ${(e as Error).message}`, path: pathTo(c.node, a) });
           continue;
+        } finally {
+          AUDIT.counts = null;
         }
         const o = r.obs;
+        for (const p of o.paras ?? []) {
+          const id = paraId(p);
+          if (paras.has(id)) continue;
+          paras.add(id);
+          const problem = renderOnce(id);
+          if (problem) renderFails.push({ para: id, problem, path: pathTo(c.node, a) });
+        }
         if (o.stuckWait) findings.push({ kind: 'stuck-wait', detail: `${label(a)} in ${s.scene} at minute ${s.minute} didn't move the clock`, path: pathTo(c.node, a) });
         let novelty = 0;
         for (const item of transitionItems(o)) if (witness(item, c.node, a)) novelty++;
@@ -252,6 +323,11 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
         graph?.push(`${c.key} ${label(a)} ${r.state.ending ? `ending:${r.state.ending}` : r.key}`);
 
         if (r.state.ending) {
+          edgeFrom.push(c.node);
+          edgeTo.push(exitOf(`ending:${r.state.ending}`));
+          let near = oneAway.get(r.state.ending);
+          if (!near) oneAway.set(r.state.ending, (near = new Set()));
+          near.add(nodeKey[c.node]!);
           if (!endings.has(r.state.ending)) endings.set(r.state.ending, addNode(c.node, a));
           else {
             const n = endings.get(r.state.ending)!;
@@ -260,6 +336,8 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
           continue;
         }
         if (o.nightEnded) {
+          edgeFrom.push(c.node);
+          edgeTo.push(exitOf(r.key));
           const was = outcomes.get(r.key);
           if (!was) {
             const strict = input.selfCheck > 0 && r.full ? keyOf(m.analysis, r.full, true) : undefined;
@@ -276,11 +354,16 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
         const was = map.get(r.key);
         if (!was) {
           const node = addNode(c.node, a);
+          met(node, r.key);
+          edgeFrom.push(c.node);
+          edgeTo.push(node);
           distinct++;
           const strict = input.selfCheck > 0 && r.full ? keyOf(m.analysis, r.full, true) : undefined;
           map.set(r.key, { node, check: r.check, ...(strict ? { strict } : {}), scene: r.state.scene });
           buckets[r.state.minute]!.push({ node, novelty, depth: depth[node]!, key: r.key, state: r.state });
         } else {
+          edgeFrom.push(c.node);
+          edgeTo.push(was.node);
           if (was.check !== r.check) findings.push({ kind: 'hash-mismatch', detail: `SHA-256 matched and FNV-1a didn't (key ${r.key})`, path: pathTo(c.node, a) });
           if (!expandedFlag[was.node] && depth[c.node]! + 1 < depth[was.node]!) {
             parent[was.node] = c.node;
@@ -317,6 +400,24 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
     return s;
   }
 
+  // The explored graph, as it is (§5, D3): what each state can still reach is worked out over every night's at once.
+  const keys = new Uint32Array(parent.length * 2);
+  const kind = new Uint8Array(parent.length);
+  metHi.forEach((hi, node) => {
+    keys[node * 2] = hi;
+    keys[node * 2 + 1] = metLo[node]!;
+    kind[node] = nodeKey[node] === undefined ? 1 : 2;
+  });
+  const reach = {
+    exits: [...exitIndex.keys()],
+    keys,
+    kind,
+    from: Int32Array.from(edgeFrom),
+    to: Int32Array.from(edgeTo),
+    // Less the root's edge to its own 02:47, which is no move.
+    edges: edgeFrom.length - 1,
+  };
+
   const witnesses: Witness[] = [...best]
     .map(([item, w]) => ({ item, path: pathTo(w.parent, w.action ?? undefined), ...(w.extra ? { extra: w.extra } : {}) }))
     .sort((x, y) => (x.item < y.item ? -1 : x.item > y.item ? 1 : 0));
@@ -333,6 +434,11 @@ export function exploreNight(m: Model, input: NightInput): NightOutput {
     counterMax,
     selfChecks,
     ...(graph ? { graph } : {}),
+    reach,
+    oneAway: Object.fromEntries([...oneAway].sort((x, y) => (x[0] < y[0] ? -1 : 1)).map(([e, ks]) => [e, [...ks].sort()])),
+    audit,
+    paragraphs: [...paras].sort(),
+    renderFails,
   };
 }
 

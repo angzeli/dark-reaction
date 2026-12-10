@@ -56,6 +56,8 @@ export interface RunInputs {
   options: Record<string, number | boolean>;
   /** Witnesses replayed on the plain engine: which failed, and why. */
   verified: { paths: number; failures: string[] };
+  /** The hints the run seeded from (they change the results too): the file, or why none; how many; the file's SHA-256 (first 16 digits). */
+  hints?: { from: string; count: number; sha256: string | null };
 }
 
 export function buildGraph(r: RunInputs): Record<string, unknown> {
@@ -133,7 +135,7 @@ export function buildGraph(r: RunInputs): Record<string, unknown> {
   const witnesses: Record<string, unknown> = {};
   for (const item of [...sr.witnesses.keys()].sort()) {
     const w = sr.witnesses.get(item)!;
-    witnesses[item] = { actions: w.path.length, nights: w.nights, path: w.path.map(label), ...(w.extra ? { extra: w.extra } : {}) };
+    witnesses[item] = { actions: w.path.length, nights: w.nights, path: w.path.map(label), ...(w.extra ? { extra: w.extra } : {}), ...(w.via ? { via: w.via } : {}) };
   }
   const endings: Record<string, unknown> = {};
   for (const e of content.endings) {
@@ -146,6 +148,7 @@ export function buildGraph(r: RunInputs): Record<string, unknown> {
     schema: SCHEMA,
     content: contentHash(content),
     options: r.options,
+    ...(r.hints ? { hints: r.hints } : {}),
     summary: {
       coverage: { items: u.items.length, witnessed, byKind, outside: u.outside },
       unwitnessed: r.chase.unfound.map((x) => ({ item: x.item, nearest: Number.isFinite(x.nearest) ? Math.round(x.nearest * 100) / 100 : null })),
