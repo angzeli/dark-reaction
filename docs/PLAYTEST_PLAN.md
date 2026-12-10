@@ -1,6 +1,6 @@
 # Playtest plan: an automated playtester for Dark Reaction《暗反應》
 
-**Status:** gate G0, a proposal for review. Nothing in this PR changes the game; the tool itself starts at G1, once this plan is approved.
+**Status:** G0 approved (#225), with the recommendations for D1–D10. G1, the explorer, is in `scripts/playtester/`: `node scripts/playtester/run.ts` writes `spoilers/graph.json`. Nothing in this work changes the game.
 
 **No spoilers here.** This file names mechanics, ids and counts, never story. Everything that reveals plot (endings by name, routes, hidden things, the findings themselves) goes under `spoilers/`, from G1 on, and stays out of the README.
 
@@ -183,7 +183,7 @@ The search keeps every id (a near-full key). Each other row counts the classes o
 ### 4.1 Principle
 
 Every line of the report is one of:
-- **W, witnessed:** a choice sequence (with puzzle moves where a puzzle is played) that a fresh game replays to the claimed state. The game is built with `newGameState` and the item's new-game+ seed, if any, and driven through the public API only (`choose`, `completePuzzle`, `correctFudge`, `takeCard`, and `discover` for the anomalies the UI records). The replay is the evidence, and the tool re-runs it before writing the report.
+- **W, witnessed:** a choice sequence (with puzzle moves where a puzzle is played) that a fresh game replays to the claimed state. The game is built with `newGameState` and the item's new-game+ seed, if any, and driven through the public API only (`choose`, `completePuzzle`, `correctFudge`, `takeCard`, and `discover` for the anomalies the UI records). The replay is the evidence, and the tool re-runs it before writing the report. *As built in G1:* every witness is replayed on its own, on the real content, and its item is checked against that game alone, not the search's instruments: the state it ends in, what the last action left on screen and on the lights-out cards, and a record of the scenes it entered, the events it fired, the rule the dark fell on and the entries 02:47 wrote.
 - **P, proven:** a static argument over the closed condition and effect languages, or the exhaustion of a finite search whose model provably contains every real behaviour (§4.6). The argument is printed with the claim.
 - **U, unknown:** neither. Listed explicitly, with the closest witness and why the proof failed. Any U is itself a finding.
 
@@ -216,7 +216,7 @@ After every action, queued cards are drained (`takeCard`), as the UI does. A sta
 
 Everything else is kept exactly, including the used-look set, every event already fired tonight (an event yet to fire can still interrupt a wait) and **all 13 fragment ids**, even the 8 that no condition names. A threshold reads the fragment count, and gaining a fragment you already hold adds nothing, so *which* fragments you hold decides what a later gain does to the count. Keeping only the count would merge two states that play differently: one where the next fragment raises the count, and one where it doesn't. Layer 1's key goes further. It merges looks it considers spent, ignores events that only print text, keeps only the notebook entries and fragments read by conditions that decide play (with the fragment count beside them), and caps the loop at 6. Those merges are useful for sampling, but each, apart from the loop cap, can join two states that play differently, which a witness or a proof can't allow. (The loop cap only hides one achievement.) The fragment merge, for one, does exactly what the paragraph above rules out. The exact key isn't inflated by this. At 02:48 it tells 114 states apart where Layer 1's key tells 206 (Layer 1 keeps the used-marks of repeatable choices, which nothing reads), and by 02:52 the two are close (192,591 and 199,889). Counted over the same 1,957,339 concrete states at 02:52, the exact key's classes number exactly what a search keyed by it finds (192,591). So within that window the key merges nothing that plays differently.
 
-**A strict mode** (`--strict-key`) keeps every id. **A self-check** runs whenever two strict states share an exact key: in a fixed number of cases per scene, it confirms they offer the same actions and that each action leads to the same key. A failure is a bug in the read analysis, and the run stops.
+**A strict mode** (`--strict-key`) keeps every id. **A self-check** runs whenever two strict states share an exact key: in a fixed number of cases per scene, it confirms they offer the same actions and that each action leads to the same key. A failure is a bug in the read analysis, and the run stops. *As built in G1:* it runs where states merge within a night, where two of a night's 03:33s reach one 02:47, and where 02:47s from different nights merge, which is where the loop's folding merges states. A move back to a night's own 02:47 is not checked, since only that state's slimmed form is kept.
 
 128 bits make a collision across 10⁹ states about one in 10²¹. The run also checks every key match against a second, independent 64-bit hash, and reports any disagreement.
 
@@ -241,9 +241,12 @@ The tool lists every numeric field with its bound and how the key treats it. It 
 ### 4.5 The explorer (G1)
 
 - **Shape.** The search runs night by night. Within a night it goes minute by minute, so states at an earlier minute are finished before later ones. Zero-minute moves (Back, the lanyard, scene changes) are allowed within a minute, and the key closes the zero-minute cycles they make. Nights are queued by their 02:47 state.
-- **Order.** Each night is exhaustive up to a per-minute budget (counted in states). Past it, states are taken in a fixed order: first those that showed something no earlier state showed (a scene, a choice, a passage, an event, a notebook entry, a puzzle outcome), then by fewest actions from the start, then by key. Novelty is judged within each night, and nights are merged in a fixed order between waves. So the order is a pure function of the content, the seeds and the budgets, and a run repeats exactly. The report gives the budget and which nights were exhaustive.
+- **Order.** Each night is exhaustive up to a per-minute budget (counted in states). Past it, states are taken in a fixed order: first those that showed something no earlier state showed (a scene, a choice, a passage, an event, a notebook entry, a puzzle outcome), then by fewest actions from the start, then by key. Novelty is judged within each night, and nights are merged in a fixed order between waves. *As built in G1:* between nights, each 02:47 is scored when first met by the persistent facts it holds that no 02:47 met before it held, and each wave explores the unexplored nights with the highest score. So the order is a pure function of the content, the seeds and the budgets, and a run repeats exactly. The report gives the budget and which nights were exhaustive.
 - **Seeds.** The search starts from a new game, plus the 02:47 of every night the six scripted routes (`src/content/routes.ts`) pass through, so the whole game is in reach of the budget from the start. The routes are replayed through the tool's own action and puzzle model, not through the validator's route player, which differs from the UI in three places (F6).
 - **Goal searches.** For each content item not yet witnessed and not yet proven unreachable, a goal-directed search runs from the explored states closest to it. It is a best-first search towards the item's condition, ranked by how many of the condition's atoms are still unmet, with its own budget. A goal search that finds its item adds a witness; one that fails leaves the item **U**.
+  - *As built in G1.* The distance also counts how far a counter is short of its threshold, how many moves the scene graph puts between you and a scene, and half the distance to whatever writes an unmet id; an atom only a later night can meet pulls towards 03:33. Besides §4.2's actions, a goal search may *wait the night out* as one move (recorded as the real actions it takes).
+  - Before the best-first search, it tries edits of the witness paths that end nearest the item: leave one action out, play the last night again, or both, played loosely (a choice no longer on offer gives way to its shortcut, else is skipped). This finds the variants best-first search can't: a night that needs something *not* done (an atom that can't be undone), or the same night twice.
+  - Goal searches run in rounds. Every path found is replayed, every item it shows is offered as a witness, and the end of every witness is a start for the next round. They use the strict key, since a start may lack ids the exact key dropped, which changes nothing that decides play.
 - **Shortest paths** to each ending: the shortest witness found, by action count (§4.2's alphabet), ties broken by fewer nights, then by action ids. The report prints it with a lower bound and says whether optimality is proven. No ending can be reached within night 1, and night 1 alone can't be exhausted, so optimality can only come from a lower-bound argument (the structural pass, or a relaxed search over the nights involved), not from exhaustion (D4).
 - **Output.** `spoilers/graph.json` holds two graphs and a summary: the **night graph** (each distinct 02:47 state explored, the nights between them, and which endings each can reach), and the **scene graph** (scenes as nodes, observed moves between them as edges, the input to the map). The full explored state graph (millions of states) is written only on request, as NDJSON, to a git-ignored path (D5).
 
@@ -277,7 +280,7 @@ The engine never sees a puzzle's moves, only the result a view reports: solved, 
 
   It also needs two things from the views and the frame: a view reports *solved* or *failed* only when the logic is solved or failed, and leaving before the first move is always possible. The G0 search checked this closure for all ten puzzles at every start minute. (The tenth, opened at 03:33, reports 0 minutes whatever happens, so the reduction holds for it trivially.) It cuts up to about 90 results per opening down to at most three. The tool re-checks the three facts on every run. If one stops holding, it falls back to exact result sets per minute, cached by puzzle, start minute, act and item.
 - **What a result depends on.**
-  - The start minute: the minute the opener was chosen plus its cost. An opener that costs a minute, taken at 03:32, never opens. The one opener that costs nothing does open at 03:32, and that puzzle can still be failed there in 0 minutes. Every puzzle has a latest start set by the clock, and one adds a tighter one of its own (it can only be solved from minute 32).
+  - The start minute: the minute the opener was chosen plus its cost. An opener that costs a minute, taken at 03:32, never opens. The one opener that costs nothing does open at 03:32, and that puzzle can still be failed there in 0 minutes. Every puzzle has a latest start set by the clock, and one adds a tighter one of its own (opened after minute 32, it can't be solved, though the clock alone would allow up to 36).
   - The act, which the logic's `init` receives.
   - Whether you carry the one item a puzzle asks about (`PuzzleApi.has`). Without it that puzzle can't be solved; with it, it can't fail.
 
@@ -307,6 +310,17 @@ The engine never sees a puzzle's moves, only the result a view reports: solved, 
 ### 4.10 Budget
 
 The CI run (G4) is meant to take under 60 seconds; the full run (G1–G2) is a script you start by hand, minutes to an hour on four cores. Night searches are independent, so the full run uses worker threads, one night per worker, and merges results in a fixed order. The defaults are set in G1 from measurements, and every budget and its effect are in the report.
+
+*Measured in G1* (four cores, 8 nights per wave; items witnessed of 688, by the waves alone and after the goal searches; every witness replayed and checked):
+
+| Budget per minute × nights | Waves | Witnessed (waves) | Goal searches (budget × rounds) | Witnessed in all | Time |
+|---|---|---|---|---|---|
+| 30 × 6 | 1 | 605 | 2,000 × 2 | 678 | 18 s |
+| 60 × 12 | 2 | 626 | 3,000 × 2 | 680 | 21 s |
+| 200 × 64 | 8 | 643 | none (`--rounds 0`) | 643 | 52 s |
+| **200 × 96 (default)** | 12 | 643 | 20,000 × 4 | 681 | 2 min 40 s |
+
+Past a few dozen nights the waves add little; the goal searches, which chain on everything found so far, do the rest. The defaults spend the extra nights on a fuller night graph, which G2's softlock check works over.
 
 ## 5. What the report says (G2: `spoilers/REPORT.md`)
 
@@ -348,7 +362,7 @@ Also, as information: anomalies and achievements by whether and where they can b
 | Gate | Delivers |
 |---|---|
 | G0 | this plan; `docs/PROGRESS.md`; the tracking issue #224 |
-| G1 | `scripts/playtester/` (CLI `node scripts/playtester/run.ts`; `lib/`: key, actions, search, puzzles, lemmas, static analysis); unit tests in `tests/playtester-*.test.ts`; `spoilers/README.md` (what's here, spoiler warning), `spoilers/graph.json` |
+| G1 | `scripts/playtester/` (CLI `node scripts/playtester/run.ts`; `lib/`: key, actions, search, night, goal, chase, idle, puzzles, lemmas, static analysis, items, replay, output, worker pool); unit tests in `tests/playtester-*.test.ts`; `spoilers/README.md` (what's here, spoiler warning), `spoilers/graph.json` |
 | G2 | `spoilers/REPORT.md`; one issue per bug found |
 | G3 | `spoilers/map.dot`, `spoilers/map.svg` |
 | G4 | `tests/playtester.test.ts`, `spoilers/must-reach.json`, `spoilers/baseline.json`; `docs/qa/README.md` gains a section |
@@ -390,7 +404,7 @@ Reading the code for this plan turned up the following. None is filed yet: G2 is
 | F5 | **Layer 1 hashes keys to 53 bits with no full-key check.** A collision merges two states silently. By the birthday bound, that's about 1 in 600 at the 5.5 million states the v1.0.1 passes reached, 1 in 280 at the nightly cap of 8 million, and 1 in 8 at 50 million. | `scripts/qa/lib/play.ts` (`hash`), used in `scripts/qa/lib/explorer.ts` | Code read; the birthday bound. |
 | F6 | **The validator's route player differs from the UI in three places.** One puzzle is always solved as if the item were carried. A scripted "fail" step sends a leave, so no route can fail a puzzle. A solve that runs past 03:33 still counts as solved, where the UI reports *left*. No current route depends on any of them. | `src/engine/simulate.ts` | Code read. |
 | F7 | **Some docs and comments are out of date.** The CI run is said to take about 30 s (58 s measured here). The unit test is said to use 40 states a minute and 300 fuzz runs (it uses 15 and 150). Three content comments give a hidden thing's count as six, where the code and both languages say three. | `docs/qa/README.md`, `docs/qa/PLAYTEST-REPORT.md`, `src/content/squid.ts`, `src/content/night.ts` | Code read, and a timed run. |
-| F8 | **In the six puzzles with reading minutes, the first interaction (even one that changes nothing) charges them, but leaving untouched costs nothing.** This may be intended. | the puzzle views and `frame.ts` | Code read. A question, not yet a bug. |
+| F8 | **In the six puzzles with reading minutes, the first interaction (even one that changes nothing) charges them, but leaving untouched costs nothing.** This may be intended. | the puzzle views and `frame.ts` | Code read. **Intended** (the owner, 2026-12-09): not filed. |
 | F9 | **Number keys reach only the first ten choices.** One hub can show 13, which puts *Go somewhere else…* and *Wait…* 12th and 13th, with no number key (Tab and the arrow keys still reach them). | `src/ui/app.ts` (the key handler) | Seen in a sampled walk of the engine. Needs a browser check. |
 | F10 | **Latent: an achievement can be lost.** `discover()` returns early for an anomaly already in the state. If a later build attaches an achievement to an existing anomaly, a gallery that already holds the anomaly never grants it. Nothing is affected today. | `src/engine/engine.ts` (`discover`) | Code read. |
 

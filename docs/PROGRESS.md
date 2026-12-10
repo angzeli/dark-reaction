@@ -6,15 +6,15 @@ A running log so a fresh session can resume cold. Newest first. Update it in eve
 
 - **Released:** [v1.1.0](https://github.com/angzeli/dark-reaction/releases/tag/v1.1.0) on f068eff (#223's commit, 2026-11-25), after [v1.0.1](https://github.com/angzeli/dark-reaction/releases/tag/v1.0.1) and [v1.0.0](https://github.com/angzeli/dark-reaction/releases/tag/v1.0.0) (2b71b0a, #88). Milestones M1–M7 and Playtest (v1.0.1) are closed.
 - **The playtest pass is done:** three layers of tools, three passes, 53 issues; the report is [`docs/qa/PLAYTEST-REPORT.md`](qa/PLAYTEST-REPORT.md). M7's rules and its full list are in [`docs/HUMOUR.md`](HUMOUR.md) (spoilers).
-- **Working on:** the **automated playtester** (#224, milestone *Automated playtester*). It is a headless tool that maps what a player can reach and reports bugs, and it goes through five gates, each a PR the owner reviews: G0 plan, G1 explorer, G2 report, G3 map, G4 CI test. It is report-only: no change to story, choices or logic. **G0 is in review:** [`docs/PLAYTEST_PLAN.md`](PLAYTEST_PLAN.md), decisions D1–D10 in its §9.
-- **Last merged:** #223, the freezer test's race (closes #222), after #221 Final localisation pass, cold read-throughs, and v1.1.0 (closes #211).
+- **Working on:** the **automated playtester** (#224, milestone *Automated playtester*). It is a headless tool that maps what a player can reach and reports bugs, and it goes through five gates, each a PR the owner reviews: G0 plan, G1 explorer, G2 report, G3 map, G4 CI test. It is report-only: no change to story, choices or logic. **G0 is merged** (#225: [`docs/PLAYTEST_PLAN.md`](PLAYTEST_PLAN.md); the owner approved the recommendations for D1–D10). **G1, the explorer, is in review:** `scripts/playtester/`, run with `node scripts/playtester/run.ts`, writes `spoilers/graph.json` (spoilers; `spoilers/README.md` explains it).
+- **Last merged:** #225, the playtester's plan (G0 of #224), after #223, the freezer test's race (closes #222).
 - **The owner decided the five proposals** (2026-11-24): #124 the one-line reason; #125 all of it, the Kraken's three purges included; #153 yes; #161 yes; #162 no (closed as not planned).
 
 ## Next
 
-1. **The owner reviews G0** (the plan and D1–D10). Nothing of G1 starts before that.
-2. G1–G4 of #224, one PR per gate, each stopping for review. The tool lives in `scripts/playtester/`, its outputs in `spoilers/`, its CI test in `tests/playtester.test.ts`; Layer 1 (`scripts/qa/`) stays as it is.
-3. The candidates in the plan's §11 (F1–F10) become their own issues once D7 and D10 are settled.
+1. **The owner reviews G1.** Nothing of G2 starts before that.
+2. G2–G4 of #224, one PR per gate, each stopping for review: G2 the report (`spoilers/REPORT.md`: it settles the items G1 left unwitnessed, proving each unreachable or listing it as unknown, and files a bug for each real one), G3 the map, G4 the CI test (`tests/playtester.test.ts`). Layer 1 (`scripts/qa/`) stays as it is.
+3. The plan's candidates are filed on the *Automated playtester* milestone: #226–#232 (F2–F7, F10), #233 (F1) and #234 (F9), both reproduced in the browser. F8 (a puzzle's reading minutes charged on the first interaction, while leaving untouched is free) is intended, the owner decided (2026-12-09), so it isn't filed.
 4. Still open from before M7: on a phone at the largest text sizes the choices still start below the fold (#116), a design decision for the owner. Watch the nightly QA run (`nightly-qa.yml`).
 
 ### Issue map
@@ -25,7 +25,7 @@ A running log so a fresh session can resume cold. Newest first. Update it in eve
 - **M5 Act III & Endings:** #20 Act III content, #21 Act III puzzles (Schlenk, chirp, fabrication, peak match), #22 six endings, #23 gallery + new game+, #24 Playwright bot
 - **M6 Polish & Release:** #25 accessibility, #26 polish, #27 README, credits, v1.0.0
 - **M7 Anomalies (v1.1.0):** #202 HUMOUR.md, #203 tone tags + registry + validator, #204 campus in-jokes, #205 the console, #206 Act I rooms, #207 the rest of the building, #208 achievements + counter, #209 hidden eggs, #210 cameos, #211 final pass + v1.1.0, #222 the freezer test's race (flaky e2e)
-- **Automated playtester:** #224 (G0–G4)
+- **Automated playtester:** #224 (G0–G4; G0 #225). Filed from the plan: #226–#232, #233, #234
 - **Playtest (v1.0.1):** #90 Layer 1 explorer and fuzzer, #91 nightly run, #92 Layer 2 playtest driver, #93 Layer 3 sweep, glyphs and visual baselines, #98 the affordance check (the canary). The first pass's findings: #101–#129 (majors #101–#107 and #127; `needs-decision` #124, #125). The second pass's: #140–#162 (majors #140, #156; `needs-decision` #153, #161, #162; #154 a record of what was left as designed). From cold reviews: #141, #163. The third pass's: #185.
 
 ## Open decisions and blockers
@@ -37,6 +37,12 @@ A running log so a fresh session can resume cold. Newest first. Update it in eve
 ## Log
 
 ### 2026-12-09
+- #224, G1: **the playtester's explorer** (`scripts/playtester/`; outputs in `spoilers/`). It drives the real engine and content through the public API and four wrapped methods (`paragraphs`, `learn`, `discover`, `navigate`, to see what each step shows), and models only what can't run headless: what each puzzle's view and the frame can report, from the puzzles' own logic.
+  - **Search.** Night by night, minute by minute, keyed by SHA-256 of the behaviour state with an independent 64-bit check; nights in waves, from a new game and the scripted routes' nights, on worker threads with a fixed merge order. Then goal searches in rounds for whatever the waves missed: best-first towards the item's condition, plus edits of near-miss paths (leave an action out, play the last night again).
+  - **Checks on every run:** the dead-end and 03:33 lemmas, the three facts behind the puzzle reduction, counter ceilings, the key self-check (within a night and where 02:47s merge), and every witness replayed on the plain engine and checked to show its item. Waiting forever is reported (the loop counter has no bound; the key closes the cycle after 15 nights), not followed.
+  - **At the default budgets** (under three minutes on four cores) it witnesses 681 of the 688 items the content defines, every ending among them, with no dead end, no unbounded counter past its ceiling and no tool inconsistency. The seven left are for G2 to prove unreachable or list as unknown. Same commit and options give the same `graph.json`, byte for byte, with any number of threads.
+  - Tests: `tests/playtester-{analysis,key,puzzles,search}.test.ts`, 47 tests in about 15 s.
+  - **Reviewed cold** before the PR: four reviewers (model, search, goals, tests), each finding checked by a skeptic. Twelve held up, all in the tool, none in the game, and all are fixed. The most serious: witness replay checked only that a path could be played, not that it showed its item (now every witness is replayed and checked on the plain engine, and false witnesses fail a test); the scene graph labelled a walk or choice that ran into 03:33 as a 03:33 move (59 of 112 edges); some goal conditions dropped a requirement they couldn't model and came out always true; and the one ending the engine triggers itself, rather than the content, had no goal condition at all. Codex's review of the PR then found the scripted routes' moves missing from the scene graph, which left three endings with no way in on the map; they're recorded now, and a test checks that every scene and ending reached has a move into it.
 - #224, G0: **the automated playtester's plan** ([`docs/PLAYTEST_PLAN.md`](PLAYTEST_PLAN.md), spoiler-free). It's a proposal only: no code, no content change. What it establishes:
   - **The state space can't be enumerated.** Night 1 alone, measured with the real engine under an exact key, has 192,591 distinct states at 02:52 and 1,000,230 at 02:53, growing five- to six-fold a minute. That comes from the subsets of once-per-night looks a player can take. Even an over-approximation reaches 646,809 states at 02:59 and keeps growing.
   - **So "complete" is defined over content.** Every ending, scene, choice, passage, event, entry, puzzle result and lights-out rule is either witnessed (a replayed choice sequence) or proven unreachable; anything else is listed as unknown. Dead ends and softlocks are ruled out by lemmas the tool re-checks, plus a check on every state visited.
