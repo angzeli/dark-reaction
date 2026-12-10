@@ -41,3 +41,7 @@ desktop.ini
 *.swp
 *.swo
 *~
+
+# Playtester (scripts/playtester): timings and the optional full state graph stay local
+spoilers/run.log
+spoilers/full-graph.ndjson
