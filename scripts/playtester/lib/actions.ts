@@ -17,6 +17,7 @@ import { holds } from '../../../src/engine/conditions.ts';
 import { Game } from '../../../src/engine/engine.ts';
 import type { Card, Content, EndingId, GameState, LightsOutRule, LocationId, Paragraph, PhantomDef, TextRef } from '../../../src/engine/types.ts';
 import type { Analysis } from './analysis.ts';
+import { AUDIT, auditContent, type AuditSite } from './audit.ts';
 import { keys, slim } from './key.ts';
 import { asks, consoleFinds, exactResults, reducedResults, type PuzzleContext, type PuzzleEnding } from './puzzles.ts';
 
@@ -71,6 +72,8 @@ export interface Observed {
   nightEnded: boolean;
   /** A wait that didn't move the clock: a breach of the 03:33 lemma's engine half (§4.6.3). */
   stuckWait?: boolean;
+  /** Every paragraph the step put before the player, with its parameters: the screen it left, what the lights went out on, and the epilogue. */
+  paras?: Paragraph[];
 }
 
 /** The recorder the wrappers write to while a step runs. One step at a time per thread. */
@@ -113,8 +116,10 @@ export function observingContent(content: Content): Content {
 export interface Model {
   /** The real content: witnesses replay on it. */
   content: Content;
-  /** The observing copy the search plays on. */
+  /** The observing copy the search plays on (built on the auditing copy, `audit.ts`). */
   observing: Content;
+  /** The conditions the audit watches, in a fixed order. */
+  sites: AuditSite[];
   analysis: Analysis;
   /** Keep every id and the loop exactly (`--strict-key`). */
   strict: boolean;
@@ -127,16 +132,19 @@ export interface Model {
 
 export function makeModel(content: Content, analysis: Analysis, strict = false): Model {
   const f = analysis.puzzleFacts;
-  const observing = observingContent(content);
+  const audited = auditContent(content);
+  const observing = observingContent(audited.content);
   return {
     content,
     observing,
+    sites: audited.sites,
     analysis,
     strict,
     reduced: f.openersOffHub.length === 0 && f.timedOutcomes.length === 0 && f.eventEffects.length === 0,
-    eventByText: new Map(content.events.map((e) => [e.text, e.id] as const)),
-    lightsOut: content.lightsOut,
-    phantoms: content.phantoms,
+    // The copies' own objects: the recorder knows a rule's or an event's text by identity.
+    eventByText: new Map(observing.events.map((e) => [e.text, e.id] as const)),
+    lightsOut: observing.lightsOut,
+    phantoms: observing.phantoms,
   };
 }
 
@@ -155,7 +163,10 @@ export function actionsOf(m: Model, s: GameState): Action[] {
   }
   const g = new Game(m.observing, s);
   const out: Action[] = [];
-  for (const c of g.choices()) {
+  AUDIT.state = s;
+  const offered = g.choices();
+  AUDIT.state = null;
+  for (const c of offered) {
     if (c.id === 'meta:travel') out.push(...m.content.locations.filter((loc) => loc.id !== s.location).map((loc): Action => ({ t: 'go', to: loc.id })));
     else if (c.id === 'meta:wait') for (const n of [1, 5, 10]) out.push({ t: 'wait', n });
     else if (c.id === 'meta:back') out.push({ t: 'back' });
@@ -170,17 +181,23 @@ export function stateShows(m: Model, s: GameState): { offered: string[]; asides:
   if (s.ending) return { offered: [], asides: [], consoleFinds: [], keyFinds: [] };
   if (s.puzzle) return { offered: [], asides: [], consoleFinds: s.puzzle === 'console' ? consoleFinds(m.content, s.act, s.minute) : [], keyFinds: [] };
   const g = new Game(m.observing, s);
-  const offered = g.choices().filter((c) => c.kind === 'normal').map((c) => c.id);
-  // A key sequence the UI listens for in a calm scene with nothing pending (app.ts trySlide).
-  const tag = g.scene.tone;
-  const keyFinds = (typeof tag === 'string' ? tag : tag[s.act]) === 'calm' ? m.content.anomalies.filter((a) => a.trigger.kind === 'keys').map((a) => a.id) : [];
-  const asides: string[] = [];
-  const known = new Set(s.known.map((k) => k.id));
-  for (const n of m.content.notebook) {
-    if (!known.has(n.id)) continue;
-    for (const a of n.asides ?? []) if (holds(a.if, s)) asides.push(a.key);
+  AUDIT.state = s;
+  try {
+    const offered = g.choices().filter((c) => c.kind === 'normal').map((c) => c.id);
+    // A key sequence the UI listens for in a calm scene with nothing pending (app.ts trySlide).
+    const tag = g.scene.tone;
+    const keyFinds = (typeof tag === 'string' ? tag : tag[s.act]) === 'calm' ? m.content.anomalies.filter((a) => a.trigger.kind === 'keys').map((a) => a.id) : [];
+    const asides: string[] = [];
+    const known = new Set(s.known.map((k) => k.id));
+    // The observing copy's notebook, so the audit sees the asides' conditions read (the notebook shows them).
+    for (const n of m.observing.notebook) {
+      if (!known.has(n.id)) continue;
+      for (const a of n.asides ?? []) if (holds(a.if, s)) asides.push(a.key);
+    }
+    return { offered, asides, consoleFinds: [], keyFinds };
+  } finally {
+    AUDIT.state = null;
   }
-  return { offered, asides, consoleFinds: [], keyFinds };
 }
 
 /**
@@ -210,7 +227,10 @@ function instrument(m: Model, g: Game, rec: Recorder): void {
     rec.pendingPhantom = null;
     const ev = refs ? m.eventByText.get(refs) : undefined;
     if (ev) rec.events.push(ev);
-    for (const p of out) rec.texts.push(p.key);
+    for (const p of out) {
+      rec.texts.push(p.key);
+      rec.paras?.push(p);
+    }
     return out;
   };
   const learn = (own['learn'] as (id: string) => void).bind(g);
@@ -220,7 +240,12 @@ function instrument(m: Model, g: Game, rec: Recorder): void {
     rec.pendingPhantom = null;
     const had = g.state.known.some((k) => k.id === id);
     learn(id);
-    if (!had) rec.learnt.push(id);
+    if (!had) {
+      rec.learnt.push(id);
+      // A page in your handwriting puts its own body on screen, as a notice (engine.ts learn), not through paragraphs().
+      const def = m.content.notebook.find((n) => n.id === id);
+      if (def?.kind === 'phantom') rec.texts.push(def.body);
+    }
   }) as never;
   const discover = g.discover.bind(g);
   g.discover = (id: string): boolean => {
@@ -323,22 +348,27 @@ export function cloneState(s: GameState): GameState {
 export function step(m: Model, state: GameState, action: Action): StepResult {
   const s = cloneState(state);
   const g = new Game(m.observing, s);
-  const rec: Recorder = { texts: [], events: [], learnt: [], found: [], earned: [], rules: [], phantoms: [], scenes: [], nightEnded: false, pendingRule: null, pendingPhantom: null };
+  const rec: Recorder = { texts: [], events: [], learnt: [], found: [], earned: [], rules: [], phantoms: [], scenes: [], nightEnded: false, pendingRule: null, pendingPhantom: null, paras: [] };
   instrument(m, g, rec);
   const before = { loop: s.loop, minute: s.minute };
   current = rec;
+  AUDIT.state = s;
   try {
     if (action.t === 'pz') rec.puzzle = `${s.puzzle}:${action.ending.kind}`;
-    perform(g, action);
+    // The screen the lights went out on, system notices and all, is on a card the UI shows.
+    for (const c of perform(g, action)) if (c.kind === 'lightsout') rec.paras!.push(...c.before);
     if (g.state.ending) {
       rec.ending = g.state.ending;
-      const def = m.content.endings.find((e) => e.id === g.state.ending);
+      // The UI shows the epilogue as the game ends (app.ts), read on the state it ended in.
+      const def = m.observing.endings.find((e) => e.id === g.state.ending);
       if (def) g.paragraphs(def.epilogue, 'text');
     }
   } finally {
     current = null;
+    AUDIT.state = null;
   }
   const after = g.state;
+  rec.paras!.push(...after.display);
   rec.nightEnded = after.loop !== before.loop || (after.ending !== null && after.minute >= 46);
   if (action.t === 'wait' && after.loop === before.loop && after.minute <= before.minute && !after.ending) rec.stuckWait = true;
   rec.earned = [...after.achievements];
@@ -363,6 +393,7 @@ export function start(m: Model, newGame: () => GameState): StepResult {
   const { key, check } = keys(m.analysis, next, m.strict);
   // newGameState plays 02:47 on its own Game, so only its state is seen here: the start text is what's on screen.
   rec.texts = s.display.map((p) => p.key);
+  rec.paras = [...s.display];
   rec.scenes = [s.scene];
   rec.learnt = s.known.map((k) => k.id);
   rec.earned = [...s.achievements];

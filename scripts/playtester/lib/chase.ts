@@ -53,7 +53,7 @@ export async function chase(m: Model, sr: SearchResult, universe: readonly strin
       if (!g.found || !g.path) return;
       found.push(g.item);
       const along = observeAlong(m, first, g.path);
-      for (const s of along.seen) offer({ item: s.item, path: g.path.slice(0, s.upTo), nights: s.nights, ...(s.extra ? { extra: s.extra } : {}) });
+      for (const s of along.seen) offer({ item: s.item, path: g.path.slice(0, s.upTo), nights: s.nights, via: 'goal', ...(s.extra ? { extra: s.extra } : {}) });
       for (const e of along.sceneEdges) sr.sceneEdges.add(e);
       opts.link?.(g.path, `goal:${g.item}`);
     });
